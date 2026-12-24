@@ -27,10 +27,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install google-genai gspread google-auth google-api-python-client
 
-      - name: Write service account key and run script
-      env:
-        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
-      run: |
-        echo "$SERVICE_ACCOUNT_JSON" | base64 -d > service_account.json
-        python3 -u frame_mapper.py
+      - name: Run frame mapper
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: python3 -u frame_mapper.py

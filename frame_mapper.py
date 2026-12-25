@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -22,27 +23,38 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
 ]
 
-# 1. Load Gemini API key
-gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-if not gemini_key:
-    raise RuntimeError("GEMINI_API_KEY secret is missing or empty.")
+# 1. Load list of Gemini API keys (comma-separated)
+raw_keys = os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY", "")
+API_KEYS = [k.strip() for k in raw_keys.split(",") if k.strip()]
+if not API_KEYS:
+    raise RuntimeError("No API keys found in GEMINI_API_KEYS secret.")
 
-# 2. Load Service Account credentials directly from env (no file corruption)
+current_key_idx = 0
+client = genai.Client(api_key=API_KEYS[current_key_idx])
+print(f"Loaded {len(API_KEYS)} API key(s). Starting with Key #1.", flush=True)
+
+
+def switch_to_next_key() -> bool:
+    global current_key_idx, client
+    if current_key_idx + 1 >= len(API_KEYS):
+        return False
+    current_key_idx += 1
+    client = genai.Client(api_key=API_KEYS[current_key_idx])
+    print(f"--> Switched to API Key #{current_key_idx + 1} of {len(API_KEYS)}", flush=True)
+    return True
+
+
+# 2. Load Service Account credentials
 sa_raw = os.environ.get("SERVICE_ACCOUNT_JSON", "").strip()
 if not sa_raw:
     raise RuntimeError("SERVICE_ACCOUNT_JSON secret is missing or empty.")
 
-# Supports either raw JSON ({...}) or base64-encoded JSON
 if not sa_raw.startswith("{"):
-    import base64
     sa_raw = base64.b64decode(sa_raw).decode("utf-8").strip()
 
-sa_info = json.loads(sa_raw)
-creds = Credentials.from_service_account_info(sa_info, scopes=SCOPES)
-
+creds = Credentials.from_service_account_info(json.loads(sa_raw), scopes=SCOPES)
 gc = gspread.authorize(creds)
 drive = build("drive", "v3", credentials=creds)
-client = genai.Client(api_key=gemini_key)
 
 ws = gc.open_by_key(SHEET_ID).sheet1
 rows = ws.get_all_values()
@@ -78,6 +90,10 @@ def grab_frames(video_path: str, out_dir: str):
     )
 
 
+class AllKeysExhaustedError(Exception):
+    pass
+
+
 def identify_product(frame_paths: list[str]) -> str:
     parts = []
     for p in frame_paths:
@@ -88,11 +104,24 @@ def identify_product(frame_paths: list[str]) -> str:
         "Identify the main retail product shown across these frames "
         "(include brand/type if visible). Reply with ONLY the product name."
     )
-    resp = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=[*parts, prompt],
-    )
-    return (resp.text or "Unknown").strip().strip('"')
+
+    while True:
+        try:
+            resp = client.models.generate_content(
+                model=MODEL_NAME,
+                contents=[*parts, prompt],
+            )
+            return (resp.text or "Unknown").strip().strip('"')
+        except Exception as e:
+            err = str(e)
+            # Rotate key on quota limit (429) or invalid/blocked key (401/403)
+            if any(code in err for code in ("429", "RESOURCE_EXHAUSTED", "401", "403", "API_KEY_INVALID")):
+                print(f"Key #{current_key_idx + 1} failed ({err[:90]}...)", flush=True)
+                if switch_to_next_key():
+                    time.sleep(2)
+                    continue
+                raise AllKeysExhaustedError("All provided API keys have reached their limit or failed.")
+            raise
 
 
 done_count = 0
@@ -104,7 +133,6 @@ for idx in range(1, len(rows)):
     existing = rows[idx][1].strip() if len(rows[idx]) > 1 else ""
     row_num = idx + 1
 
-    # Skip blank links or rows already completed (will retry rows starting with 'Error:')
     if not link or (existing and not existing.startswith("Error:")):
         continue
 
@@ -127,15 +155,16 @@ for idx in range(1, len(rows)):
             ws.update(values=[[product, search_url]], range_name=f"B{row_num}:C{row_num}")
 
             done_count += 1
-            print(f"[{done_count}] Row {row_num}: {product}", flush=True)
-            time.sleep(2)
+            print(f"[{done_count}] Row {row_num} (Key #{current_key_idx + 1}): {product}", flush=True)
+            time.sleep(4)
+
+        except AllKeysExhaustedError as e:
+            print(f"{e} Stopping cleanly so remaining rows stay untouched until reset.", flush=True)
+            break
 
         except Exception as e:
             err_msg = str(e)
             print(f"Row {row_num} failed: {err_msg}", flush=True)
             ws.update(values=[[f"Error: {err_msg[:100]}", ""]], range_name=f"B{row_num}:C{row_num}")
-            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-                print("Rate limit hit—pausing 30s...", flush=True)
-                time.sleep(30)
 
 print(f"Finished batch. Total rows updated this run: {done_count}", flush=True)

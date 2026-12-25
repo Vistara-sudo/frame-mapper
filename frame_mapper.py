@@ -128,7 +128,7 @@ for idx in range(1, len(rows)):
 
             done_count += 1
             print(f"[{done_count}] Row {row_num}: {product}", flush=True)
-            time.sleep(3)
+            time.sleep(2)
 
         except Exception as e:
             err_msg = str(e)
